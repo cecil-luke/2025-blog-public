@@ -1,5 +1,5 @@
 import { useMemo } from 'react'
-import dayjs from 'dayjs'
+import { blogDate } from '@/lib/blog-date'
 import { useWriteStore } from '../stores/write-store'
 
 export function useWriteData() {
@@ -18,7 +18,7 @@ export function useWriteData() {
 	}, [form.md, images])
 
 	const title = form.title || 'Untitled'
-	const date = dayjs(form.date).format('YYYY年 M月 D日')
+	const date = blogDate(form.date).format('YYYY年 M月 D日')
 
 	return {
 		markdown: processedMarkdown,

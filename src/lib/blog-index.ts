@@ -1,59 +1,53 @@
 'use client'
 
-import { putFile, toBase64Utf8, readTextFileFromRepo } from '@/lib/github-client'
+import { readTextFileFromRepo } from '@/lib/github-client'
+import { INDEX_PATH, newestFirst, validateBlogsIndex } from './blog-index-data'
 
 import type { BlogIndexItem } from '@/app/blog/types'
 
 export type { BlogIndexItem } from '@/app/blog/types'
 
-export async function upsertBlogsIndex(token: string, owner: string, repo: string, item: BlogIndexItem, branch: string): Promise<void> {
-	const indexPath = 'public/blogs/index.json'
-	let list: BlogIndexItem[] = []
+/** 已有博客必须有索引。只有文件内容明确为 [] 时才是空列表。 */
+export async function readBlogsIndex(token: string, owner: string, repo: string, ref: string): Promise<BlogIndexItem[]> {
+	const txt = await readTextFileFromRepo(token, owner, repo, INDEX_PATH, ref)
+	if (txt === null) throw new Error(`${INDEX_PATH} 不存在或无权读取（404），已停止保存`)
+	if (!txt.trim()) throw new Error(`${INDEX_PATH} 内容为空，已停止保存`)
+	let list: unknown
 	try {
-		const txt = await readTextFileFromRepo(token, owner, repo, indexPath, branch)
-		if (txt) list = JSON.parse(txt)
+		list = JSON.parse(txt)
 	} catch {
-		// ignore parse errors and start from empty list
+		throw new Error(`${INDEX_PATH} 格式损坏，已停止保存，请先修复该文件`)
 	}
-	const map = new Map<string, BlogIndexItem>(list.map(i => [i.slug, i]))
-	map.set(item.slug, item)
-	const next = Array.from(map.values()).sort((a, b) => (b.date || '').localeCompare(a.date || ''))
-	const base64 = toBase64Utf8(JSON.stringify(next, null, 2))
-	await putFile(token, owner, repo, indexPath, base64, 'Update blogs index', branch)
+	return validateBlogsIndex(list)
 }
 
-export async function prepareBlogsIndex(token: string, owner: string, repo: string, item: BlogIndexItem, branch: string): Promise<string> {
-	const indexPath = 'public/blogs/index.json'
-	let list: BlogIndexItem[] = []
-	try {
-		const txt = await readTextFileFromRepo(token, owner, repo, indexPath, branch)
-		if (txt) list = JSON.parse(txt)
-	} catch {
-		// ignore parse errors and start from empty list
-	}
-	const map = new Map<string, BlogIndexItem>(list.map(i => [i.slug, i]))
-	map.set(item.slug, item)
-	const next = Array.from(map.values()).sort((a, b) => (b.date || '').localeCompare(a.date || ''))
-	return JSON.stringify(next, null, 2)
+export function upsertBlogIndexItem(list: BlogIndexItem[], item: BlogIndexItem): BlogIndexItem[] {
+	const next = [...list]
+	const index = next.findIndex(entry => entry.slug === item.slug)
+	if (index === -1) next.push(item)
+	else next[index] = { ...next[index], ...item }
+	return validateBlogsIndex(next).sort(newestFirst)
 }
 
-export async function removeBlogsFromIndex(token: string, owner: string, repo: string, slugs: string[], branch: string): Promise<string> {
-	const indexPath = 'public/blogs/index.json'
-	let list: BlogIndexItem[] = []
-	try {
-		const txt = await readTextFileFromRepo(token, owner, repo, indexPath, branch)
-		if (txt) list = JSON.parse(txt)
-	} catch {
-		// ignore parse errors and keep empty list
-	}
+/** 大小写不敏感：macOS 等文件系统上 Test 和 test 是同一个目录 */
+export function findSlugConflict(list: BlogIndexItem[], slug: string): BlogIndexItem | undefined {
+	const target = slug.toLowerCase()
+	return list.find(item => item.slug.toLowerCase() === target)
+}
+
+export function serializeBlogsIndex(list: BlogIndexItem[]): string {
+	return JSON.stringify([...validateBlogsIndex(list)].sort(newestFirst), null, 2)
+}
+
+export async function removeBlogsFromIndex(token: string, owner: string, repo: string, slugs: string[], ref: string): Promise<string> {
+	const list = await readBlogsIndex(token, owner, repo, ref)
 	const slugSet = new Set(slugs.filter(Boolean))
 	if (slugSet.size === 0) {
-		return JSON.stringify(list, null, 2)
+		return serializeBlogsIndex(list)
 	}
-	const next = list.filter(item => !slugSet.has(item.slug))
-	return JSON.stringify(next, null, 2)
+	return serializeBlogsIndex(list.filter(item => !slugSet.has(item.slug)))
 }
 
-export async function removeBlogFromIndex(token: string, owner: string, repo: string, slug: string, branch: string): Promise<string> {
-	return removeBlogsFromIndex(token, owner, repo, [slug], branch)
+export async function removeBlogFromIndex(token: string, owner: string, repo: string, slug: string, ref: string): Promise<string> {
+	return removeBlogsFromIndex(token, owner, repo, [slug], ref)
 }

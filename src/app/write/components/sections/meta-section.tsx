@@ -11,7 +11,6 @@ type MetaSectionProps = {
 
 export function MetaSection({ delay = 0 }: MetaSectionProps) {
 	const { form, updateForm } = useWriteStore()
-	console.log(form.date)
 
 	const { categories } = useCategories()
 	const { siteContent } = useConfigStore()
@@ -55,7 +54,7 @@ export function MetaSection({ delay = 0 }: MetaSectionProps) {
 						className='h-4 w-4 rounded border-gray-300'
 					/>
 					<label htmlFor='hidden-check' className='cursor-pointer text-sm text-gray-600 select-none'>
-						隐藏此文章（仅管理员可见）
+						不在公开列表、搜索、RSS、站点地图中展示
 					</label>
 				</div>
 			</div>

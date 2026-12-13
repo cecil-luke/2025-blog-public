@@ -1,19 +1,20 @@
 import useSWR from 'swr'
 import { useAuthStore } from '@/hooks/use-auth'
+import { newestFirst, validateBlogsIndex } from '@/lib/blog-index-data'
 import type { BlogIndexItem } from '@/app/blog/types'
 
 export type { BlogIndexItem } from '@/app/blog/types'
 
 // 改进 fetcher，抛出状态码以便处理 404
+// 服务器返回 max-age=0 + ETag，默认缓存策略每次都会校验，内容没变时只走 304
 const fetcher = async (url: string) => {
-	const res = await fetch(url, { cache: 'no-store' })
+	const res = await fetch(url)
 	if (!res.ok) {
 		const error: any = new Error('Fetch failed')
 		error.status = res.status
 		throw error
 	}
-	const data = await res.json()
-	return Array.isArray(data) ? data : []
+	return validateBlogsIndex(await res.json()).sort(newestFirst)
 }
 
 export function useBlogIndex() {
@@ -38,11 +39,8 @@ export function useBlogIndex() {
 export function useLatestBlog() {
 	const { items, loading, error } = useBlogIndex()
 
-	// 拷贝后排序，避免原地 sort 污染 SWR 缓存数据
-	const latestBlog = items.length > 0 ? [...items].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())[0] : null
-
 	return {
-		blog: latestBlog,
+		blog: items[0] ?? null,
 		loading,
 		error
 	}

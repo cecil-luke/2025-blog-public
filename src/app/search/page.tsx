@@ -5,7 +5,7 @@ import { useSearchParams, useRouter } from 'next/navigation'
 import Link from 'next/link'
 import { motion } from 'motion/react'
 import { Search, FileText, Tag as TagIcon } from 'lucide-react'
-import dayjs from 'dayjs'
+import { blogDate } from '@/lib/blog-date'
 import { useSearchIndex, search, type SearchResult } from '@/lib/search'
 import { HighlightText } from '@/components/highlight-text'
 import { useSize } from '@/hooks/use-size'
@@ -168,7 +168,7 @@ function SearchPageContent() {
 
 								{/* 元信息行 */}
 								<div className='text-secondary mt-3 flex flex-wrap items-center gap-3 text-xs'>
-									<span>{dayjs(result.date).format('YYYY年M月D日')}</span>
+									<span>{blogDate(result.date).format('YYYY年M月D日')}</span>
 									{result.tags.length > 0 && (
 										<span className='flex items-center gap-1'>
 											<TagIcon className='size-3' />

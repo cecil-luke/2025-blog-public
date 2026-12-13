@@ -1,6 +1,6 @@
 import useSWR from 'swr'
-import { useMemo, useState, useEffect } from 'react'
-import { debounce } from 'ts-debounce'
+import { useMemo } from 'react'
+import { blogDateMs } from './blog-date'
 
 // ── 类型定义 ──────────────────────────────────────────────
 
@@ -31,7 +31,7 @@ export type SearchResult = {
 // ── 索引加载（SWR 全局缓存，懒加载） ──────────────────────
 
 const fetcher = async (url: string): Promise<SearchIndexItem[]> => {
-	const res = await fetch(url, { cache: 'no-store' })
+	const res = await fetch(url)
 	if (!res.ok) throw new Error('Failed to load search index')
 	const data = await res.json()
 	return Array.isArray(data) ? data : []
@@ -39,20 +39,17 @@ const fetcher = async (url: string): Promise<SearchIndexItem[]> => {
 
 /**
  * 搜索索引 SWR hook。
- * 首次调用时才发起请求，之后全局缓存。
- * 隐藏文章对非登录用户不可见，与 useBlogIndex 行为一致。
+ * enabled 为 false 时不发请求（命令面板未打开时），首次启用后全局缓存。
+ * 构建期已排除隐藏文章，这里再过滤一次兜底。
  */
-export function useSearchIndex(includeHidden = false) {
-	const { data, error, isLoading } = useSWR<SearchIndexItem[]>('/search-index.json', fetcher, {
+export function useSearchIndex(enabled = true) {
+	const { data, error, isLoading } = useSWR<SearchIndexItem[]>(enabled ? '/search-index.json' : null, fetcher, {
 		revalidateOnFocus: false,
+		revalidateIfStale: false,
 		revalidateOnReconnect: true
 	})
 
-	const items = useMemo(() => {
-		if (!data) return []
-		if (includeHidden) return data
-		return data.filter(item => !item.hidden)
-	}, [data, includeHidden])
+	const items = useMemo(() => (data ? data.filter(item => !item.hidden) : []), [data])
 
 	return { items, loading: isLoading, error }
 }
@@ -280,7 +277,7 @@ export function search(items: SearchIndexItem[], query: string, limit?: number):
 
 		// 日期加分
 		if (item.date) {
-			const dateMs = new Date(item.date).getTime()
+			const dateMs = blogDateMs(item.date)
 			if (!isNaN(dateMs)) {
 				const daysAgo = (now - dateMs) / (1000 * 60 * 60 * 24)
 				const dateBonus = Math.max(0, Math.min(10, 10 - daysAgo / 30))
@@ -303,7 +300,7 @@ export function search(items: SearchIndexItem[], query: string, limit?: number):
 
 	results.sort((a, b) => {
 		if (b.score !== a.score) return b.score - a.score
-		return (b.date || '').localeCompare(a.date || '')
+		return blogDateMs(b.date) - blogDateMs(a.date)
 	})
 
 	return limit ? results.slice(0, limit) : results
@@ -391,27 +388,4 @@ export function highlightText(text: string, query: string): HighlightSegment[] {
 	}
 
 	return segments
-}
-
-// ── 防抖搜索 hook ───────────────────────────────────────────
-
-/**
- * 防抖搜索 hook：输入变化后 delay ms 才执行搜索，避免每次按键触发。
- */
-export function useDebouncedSearch(items: SearchIndexItem[], query: string, delay = 150) {
-	const [debouncedQuery, setDebouncedQuery] = useState(query)
-
-	const debouncedSet = useMemo(() => debounce((q: string) => setDebouncedQuery(q), delay), [delay])
-
-	useEffect(() => {
-		debouncedSet(query)
-		return () => debouncedSet.cancel()
-	}, [query, debouncedSet])
-
-	const results = useMemo(() => {
-		if (!debouncedQuery.trim()) return []
-		return search(items, debouncedQuery)
-	}, [items, debouncedQuery])
-
-	return { results, debouncing: query !== debouncedQuery }
 }

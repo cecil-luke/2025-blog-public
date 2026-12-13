@@ -1,4 +1,4 @@
-main = ".open-next/worker.js"
+main = "custom-worker.ts"
 name = "2025-blog-public"
 compatibility_date = "2025-03-25"
 compatibility_flags = ["nodejs_compat"]

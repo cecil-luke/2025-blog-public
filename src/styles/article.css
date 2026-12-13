@@ -272,7 +272,7 @@
 	color: var(--color-secondary);
 }
 
-.prose .code-block-wrapper > pre {
+.prose .code-block-body > pre {
 	margin: 0;
 	border: 0;
 	border-radius: 0;

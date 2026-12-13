@@ -1,29 +1,20 @@
 import { create } from 'zustand'
 import { toast } from 'sonner'
 import { hashFileSHA256 } from '@/lib/file-utils'
-import { loadBlog } from '@/lib/load-blog'
+import { blogDateMs, formatDateTimeLocal } from '@/lib/blog-date'
+import type { LoadedBlog } from '@/lib/load-blog'
+import { fromStoredImage, type Publication, type WriteDraft } from '../services/drafts'
 import type { PublishForm, ImageItem } from '../types'
 
-export const formatDateTimeLocal = (date: Date = new Date()): string => {
-	const pad = (n: number) => String(n).padStart(2, '0')
-	const year = date.getFullYear()
-	const month = pad(date.getMonth() + 1)
-	const day = pad(date.getDate())
-	const hours = pad(date.getHours())
-	const minutes = pad(date.getMinutes())
-	return `${year}-${month}-${day}T${hours}:${minutes}`
-}
-
-type WriteStore = {
-	// Mode state
+export type WriteStore = {
+	session: AbortController
+	beginSession: (slug?: string) => AbortController
 	mode: 'create' | 'edit'
 	originalSlug: string | null
-	setMode: (mode: 'create' | 'edit', originalSlug?: string) => void
 
 	// Form state
 	form: PublishForm
 	updateForm: (updates: Partial<PublishForm>) => void
-	setForm: (form: PublishForm) => void
 
 	// Image state
 	images: ImageItem[]
@@ -35,15 +26,29 @@ type WriteStore = {
 	cover: ImageItem | null
 	setCover: (cover: ImageItem | null) => void
 
-	// Publish state
-	loading: boolean
-	setLoading: (loading: boolean) => void
+	operation: 'publish' | 'delete' | 'discard' | 'redirect' | null
+	publication?: Publication
+	/** 有尚未发布的改动（表单、图片、封面） */
+	dirty: boolean
+	revision: number
+	saveStatus: 'idle' | 'pending' | 'saving' | 'saved' | 'error'
+	savedAt?: number
+	restoreDraft: (draft: WriteDraft, dirty: boolean) => void
+}
 
-	// Load blog for editing
-	loadBlogForEdit: (slug: string) => Promise<void>
+export function isCurrent(session: AbortController) {
+	return !session.signal.aborted && useWriteStore.getState().session === session
+}
 
-	// Reset to create mode
-	reset: () => void
+function changed(state: WriteStore) {
+	return { revision: state.revision + 1, dirty: true, saveStatus: 'pending' as const }
+}
+
+function revokePreviewUrls(images: ImageItem[], cover: ImageItem | null) {
+	for (const img of images) {
+		if (img.type === 'file') URL.revokeObjectURL(img.previewUrl)
+	}
+	if (cover?.type === 'file') URL.revokeObjectURL(cover.previewUrl)
 }
 
 const initialForm: PublishForm = {
@@ -58,15 +63,44 @@ const initialForm: PublishForm = {
 }
 
 export const useWriteStore = create<WriteStore>((set, get) => ({
-	// Mode state
+	session: new AbortController(),
+	beginSession: slug => {
+		const previous = get()
+		previous.session.abort()
+		const session = new AbortController()
+		session.signal.addEventListener('abort', () => {
+			const { images, cover } = get()
+			revokePreviewUrls(images, cover)
+		})
+		set({
+			session,
+			mode: slug ? 'edit' : 'create',
+			originalSlug: slug || null,
+			form: { ...initialForm, slug: slug || '', date: formatDateTimeLocal() },
+			images: [],
+			cover: null,
+			operation: null,
+			publication: undefined,
+			revision: 0,
+			dirty: false,
+			saveStatus: 'idle',
+			savedAt: undefined
+		})
+		return session
+	},
 	mode: 'create',
 	originalSlug: null,
-	setMode: (mode, originalSlug) => set({ mode, originalSlug: originalSlug || null }),
 
 	// Form state
 	form: { ...initialForm },
-	updateForm: updates => set(state => ({ form: { ...state.form, ...updates } })),
-	setForm: form => set({ form }),
+	updateForm: updates =>
+		set(state => {
+			if (state.operation && state.operation !== 'publish') return state
+			const form = { ...state.form, ...updates }
+			if (state.operation || state.mode === 'edit') form.slug = state.form.slug
+			if ((Object.keys(updates) as (keyof PublishForm)[]).every(key => form[key] === state.form[key])) return state
+			return { form, ...changed(state) }
+		}),
 
 	// Image state
 	images: [],
@@ -78,18 +112,12 @@ export const useWriteStore = create<WriteStore>((set, get) => ({
 			return
 		}
 		const id = Math.random().toString(36).slice(2, 10)
-		set(state => ({ images: [{ id, type: 'url', url }, ...state.images] }))
+		set(state => ({ images: [{ id, type: 'url', url }, ...state.images], ...changed(state) }))
 	},
 	addFiles: async (files: FileList | File[]) => {
-		const { images } = get()
+		const { session } = get()
 		const arr = Array.from(files).filter(f => f.type.startsWith('image/'))
 		if (arr.length === 0) return []
-
-		const existingHashes = new Map<string, ImageItem>(
-			images
-				.filter((it): it is Extract<ImageItem, { type: 'file'; hash?: string }> => it.type === 'file' && (it as any).hash)
-				.map(it => [(it as any).hash as string, it])
-		)
 
 		const computed = await Promise.all(
 			arr.map(async file => {
@@ -97,6 +125,12 @@ export const useWriteStore = create<WriteStore>((set, get) => ({
 				return { file, hash }
 			})
 		)
+		const { images, operation } = get()
+		if (!isCurrent(session) || (operation && operation !== 'publish')) return []
+		const existingHashes = new Map<string, ImageItem>()
+		for (const image of images) {
+			if (image.type === 'file' && image.hash) existingHashes.set(image.hash, image)
+		}
 
 		const seen = new Set<string>()
 		const unique = computed.filter(({ hash }) => {
@@ -124,7 +158,7 @@ export const useWriteStore = create<WriteStore>((set, get) => ({
 				return { id, type: 'file', file, previewUrl, filename, hash }
 			})
 
-			set(state => ({ images: [...newItems, ...state.images] }))
+			set(state => ({ images: [...newItems, ...state.images], ...changed(state) }))
 			resultImages.push(...newItems)
 		} else if (resultImages.length === 0) {
 			toast.info('图片已存在，不重复添加')
@@ -134,102 +168,57 @@ export const useWriteStore = create<WriteStore>((set, get) => ({
 	},
 	deleteImage: id =>
 		set(state => {
-			for (const it of state.images) {
-				if (it.type === 'file' && it.id === id) {
-					URL.revokeObjectURL(it.previewUrl)
-
-					if (it.id === state.cover?.id) {
-						set({ cover: null })
-					}
-				}
-			}
-			return { images: state.images.filter(it => it.id !== id) }
+			const image = state.images.find(it => it.id === id)
+			if (image?.type === 'file') URL.revokeObjectURL(image.previewUrl)
+			return { images: state.images.filter(it => it.id !== id), cover: state.cover?.id === id ? null : state.cover, ...changed(state) }
 		}),
 
 	// Cover state
 	cover: null,
-	setCover: cover => set({ cover }),
+	setCover: cover => set(state => ({ cover, ...changed(state) })),
 
-	// Publish state
-	loading: false,
-	setLoading: loading => set({ loading }),
-
-	// Load blog for editing
-	loadBlogForEdit: async (slug: string) => {
-		try {
-			set({ loading: true })
-			const blog = await loadBlog(slug)
-
-			// Parse images from markdown
-			const images: ImageItem[] = []
-			const imageRegex = /!\[.*?\]\((.*?)\)/g
-			let match
-			while ((match = imageRegex.exec(blog.markdown)) !== null) {
-				const url = match[1]
-				// Skip cover image and only collect content images
-				if (url && url !== blog.cover && !url.startsWith('local-image:')) {
-					// Check if already added
-					if (!images.some(img => img.type === 'url' && img.url === url)) {
-						const id = Math.random().toString(36).slice(2, 10)
-						images.push({ id, type: 'url', url })
-					}
-				}
-			}
-
-			// Set cover
-			let cover: ImageItem | null = null
-			if (blog.cover) {
-				const coverId = Math.random().toString(36).slice(2, 10)
-				cover = { id: coverId, type: 'url', url: blog.cover }
-			}
-
-			// Set form
-			set({
-				mode: 'edit',
-				originalSlug: slug,
-				form: {
-					slug,
-					title: blog.config.title || '',
-					md: blog.markdown,
-					tags: blog.config.tags || [],
-					date: blog.config.date ? formatDateTimeLocal(new Date(blog.config.date)) : formatDateTimeLocal(),
-					summary: blog.config.summary || '',
-					hidden: blog.config.hidden || false,
-					category: blog.config.category || ''
-				},
-				images,
-				cover,
-				loading: false
-			})
-
-			toast.success('博客加载成功')
-		} catch (err: any) {
-			console.error('Failed to load blog:', err)
-			toast.error(err?.message || '加载博客失败')
-			set({ loading: false })
-			throw err
-		}
-	},
-
-	// Reset to create mode
-	reset: () => {
-		// Revoke object URLs
+	operation: null,
+	dirty: false,
+	revision: 0,
+	saveStatus: 'idle',
+	restoreDraft: (draft, dirty) => {
 		const { images, cover } = get()
-		for (const img of images) {
-			if (img.type === 'file') {
-				URL.revokeObjectURL(img.previewUrl)
-			}
-		}
-		if (cover?.type === 'file') {
-			URL.revokeObjectURL(cover.previewUrl)
-		}
-
+		revokePreviewUrls(images, cover)
+		const restoredImages = draft.images.map(fromStoredImage)
+		// 封面通常就是图片列表里的某一项，保持同一个对象，删除图片时才能连带清掉封面
+		const restoredCover = draft.cover ? restoredImages.find(img => img.id === draft.cover!.id) || fromStoredImage(draft.cover) : null
 		set({
-			mode: 'create',
-			originalSlug: null,
-			form: { ...initialForm, date: formatDateTimeLocal() },
-			images: [],
-			cover: null
+			form: { ...initialForm, ...draft.form },
+			images: restoredImages,
+			cover: restoredCover,
+			revision: get().revision + 1,
+			dirty,
+			saveStatus: dirty ? 'saved' : 'idle',
+			savedAt: dirty ? draft.savedAt : undefined
 		})
 	}
 }))
+
+export function blogToDraft(blog: LoadedBlog): WriteDraft {
+	const urls = new Set<string>()
+	for (const [, url] of blog.markdown.matchAll(/!\[.*?\]\((.*?)\)/g)) {
+		if (url && url !== blog.cover && !url.startsWith('local-image:')) urls.add(url)
+	}
+	const image = (url: string) => ({ id: Math.random().toString(36).slice(2, 10), type: 'url' as const, url })
+	const { config } = blog
+	return {
+		form: {
+			slug: blog.slug,
+			title: config.title || '',
+			md: blog.markdown,
+			tags: config.tags || [],
+			date: formatDateTimeLocal(config.date ? new Date(blogDateMs(config.date)) : undefined),
+			summary: config.summary || '',
+			hidden: config.hidden || false,
+			category: config.category || ''
+		},
+		images: Array.from(urls, image),
+		cover: blog.cover ? image(blog.cover) : null,
+		savedAt: 0
+	}
+}

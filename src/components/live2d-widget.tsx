@@ -1,9 +1,9 @@
 'use client'
 
-import { useEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { usePathname } from 'next/navigation'
 import type { MenuItem, Widget } from '@lukias/l2d-cubism2'
-import { useSize } from '@/hooks/use-size'
+import { hasLive2DSpace, isReadingPage, WIDGET_LEFT, WIDGET_SIZE } from '@/lib/live2d-space'
 import { useConfigStore } from '@/app/(home)/stores/config-store'
 
 // ============================================================
@@ -27,6 +27,9 @@ const TARGET_ROUTE_PREFIXES = ['/blog', '/projects', '/about', '/share', '/blogg
 // 自动切换间隔（毫秒）—— 每五分钟
 const AUTO_SWITCH_INTERVAL = 5 * 60 * 1000
 
+// 自动切换前多久预取下一个模型。模型约 300–600 KB，大多数访客停留不到 5 分钟，不必一进页面就下载。
+const PRELOAD_LEAD = 30 * 1000
+
 // 看板娘垂直位置：七分之三，配合 translateY(-50%) 居中
 const WIDGET_TOP = '42.857%'
 
@@ -46,7 +49,7 @@ function filterSupportedModels(list: Live2DModelConfig[]): Live2DModelConfig[] {
 }
 
 function isTargetRoute(pathname: string): boolean {
-	return pathname === '/' || TARGET_ROUTE_PREFIXES.some(prefix => pathname.startsWith(prefix))
+	return pathname === '/' || TARGET_ROUTE_PREFIXES.some(prefix => pathname === prefix || pathname.startsWith(`${prefix}/`))
 }
 
 function scheduleIdle(callback: () => void, timeout: number): () => void {
@@ -59,109 +62,87 @@ function scheduleIdle(callback: () => void, timeout: number): () => void {
 	return () => window.clearTimeout(handle)
 }
 
-/** 找到 l2d-widget 创建的 container 并覆写样式为左侧固定位置 */
-function overrideContainerPosition() {
-	// l2d-widget 创建 container 的样式：position:fixed; bottom:0; left:0; pointer-events:none
-	const candidates = document.querySelectorAll<HTMLDivElement>('div')
-	for (const el of candidates) {
-		const style = el.style
-		if (
-			style.position === 'fixed' &&
-			style.pointerEvents === 'none' &&
-			(style.bottom === '0' || style.bottom === '0px') &&
-			(style.left === '0' || style.left === '0px') &&
-			style.width &&
-			style.height &&
-			// 确保是我们创建的 canvas container（包含 canvas 子元素）
-			el.querySelector('canvas')
-		) {
-			el.style.top = WIDGET_TOP
-			el.style.left = '24px'
-			el.style.bottom = 'auto'
-			el.style.right = 'auto'
-			el.style.transform = 'translateY(-50%)'
-			el.style.zIndex = '40'
-			return true
-		}
-	}
-	return false
-}
-
-// ============================================================
-// 组件
-// ============================================================
-
 export default function Live2DWidget() {
 	const pathname = usePathname()
-	const { maxSM, init } = useSize()
-	const { siteContent } = useConfigStore()
+	const configModels = useConfigStore(state => state.siteContent.live2dModels)
+	const enabled = useConfigStore(state => state.siteContent.enableLive2DWidget ?? true)
+	const models = useMemo(() => filterSupportedModels(configModels ?? DEFAULT_MODELS), [configModels])
+	const eligible = enabled && isTargetRoute(pathname) && models.length > 0
+	const [hasSpace, setHasSpace] = useState(false)
+	const shouldRender = eligible && hasSpace
+	const widgetRef = useRef<Widget | null>(null)
 
-	const widgetRef = useRef<{
-		destroy?: () => Promise<void>
-		switchModel?: (index: number) => Promise<void>
-		l2d?: { resize?: () => void; pause?: () => void; resume?: () => void }
-	} | null>(null)
-	const autoSwitchTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
-	const currentModelIndexRef = useRef(0)
+	useLayoutEffect(() => {
+		if (!eligible) return
 
-	// 从配置中读取模型列表，默认使用内置列表
-	const configModels = (siteContent as { live2dModels?: Live2DModelConfig[] }).live2dModels
-	const models = filterSupportedModels(configModels ?? DEFAULT_MODELS)
-	const enableLive2D = (siteContent as { enableLive2DWidget?: boolean }).enableLive2DWidget ?? true
+		const viewport = window.visualViewport
+		const main = isReadingPage(pathname) ? document.querySelector('main') : null
+		let article: HTMLElement | undefined
+		let frame: number | undefined
 
-	// 移动端不展示；路由不在目标列表也不展示
-	const shouldRender = enableLive2D && !maxSM && init && isTargetRoute(pathname) && models.length > 0
-
-	// 浏览器页面缩放会改变 devicePixelRatio，但画布的 CSS 尺寸不变。
-	// 主动调用库的 resize()，让 WebGL 画布按新的像素比重新适配，避免放大后发虚。
-	useEffect(() => {
-		let resizeFrame: number | null = null
-
-		const handleViewportResize = () => {
-			if (resizeFrame !== null) cancelAnimationFrame(resizeFrame)
-			resizeFrame = requestAnimationFrame(() => {
-				resizeFrame = null
-				widgetRef.current?.l2d?.resize?.()
+		const measure = () => {
+			// 路由切换时旧页面可能仍在 DOM 中，但已被隐藏。
+			const current = main ? Array.from(main.querySelectorAll('article')).find(node => node.getClientRects().length > 0) : undefined
+			if (current !== article) {
+				if (article) sizes?.unobserve(article)
+				article = current
+				if (article) sizes?.observe(article)
+			}
+			const visible = { width: viewport?.width ?? window.innerWidth, offsetLeft: viewport?.offsetLeft ?? 0 }
+			setHasSpace(hasLive2DSpace(pathname, visible, article?.getBoundingClientRect().left))
+		}
+		const onResize = () => {
+			if (frame !== undefined) return
+			frame = requestAnimationFrame(() => {
+				frame = undefined
+				measure()
+				// 浏览器缩放后按新的像素比重新适配 WebGL 画布。
+				widgetRef.current?.l2d.resize()
 			})
 		}
 
-		window.addEventListener('resize', handleViewportResize)
-		window.visualViewport?.addEventListener('resize', handleViewportResize)
-
-		return () => {
-			if (resizeFrame !== null) cancelAnimationFrame(resizeFrame)
-			window.removeEventListener('resize', handleViewportResize)
-			window.visualViewport?.removeEventListener('resize', handleViewportResize)
+		// 正文可能异步出现或被替换。只在阅读页观察 main，不监听 widget 自己的 DOM。
+		const sizes = main ? new ResizeObserver(measure) : null
+		const content = main
+			? new MutationObserver(() => {
+					if (!article?.isConnected) measure()
+				})
+			: null
+		if (main) {
+			sizes?.observe(main)
+			content?.observe(main, { childList: true, subtree: true })
+			viewport?.addEventListener('scroll', measure)
 		}
-	}, [])
+		measure()
+		window.addEventListener('resize', onResize)
+		viewport?.addEventListener('resize', onResize)
+		return () => {
+			if (frame !== undefined) cancelAnimationFrame(frame)
+			sizes?.disconnect()
+			content?.disconnect()
+			viewport?.removeEventListener('scroll', measure)
+			window.removeEventListener('resize', onResize)
+			viewport?.removeEventListener('resize', onResize)
+		}
+	}, [eligible, pathname])
 
 	// 页面切到后台时暂停 WebGL 渲染，回来后继续，降低 CPU/GPU 和电量消耗。
 	useEffect(() => {
 		const handleVisibilityChange = () => {
-			if (document.hidden) widgetRef.current?.l2d?.pause?.()
-			else widgetRef.current?.l2d?.resume?.()
+			if (document.hidden) widgetRef.current?.l2d.pause()
+			else widgetRef.current?.l2d.resume()
 		}
 
 		document.addEventListener('visibilitychange', handleVisibilityChange)
 		return () => document.removeEventListener('visibilitychange', handleVisibilityChange)
 	}, [])
 
-	useEffect(() => {
-		if (!shouldRender) {
-			// 清理：销毁 widget（async 但不需要等待——destroy 会做完整资源回收）
-			if (widgetRef.current) {
-				widgetRef.current.destroy?.()
-				widgetRef.current = null
-			}
-			if (autoSwitchTimerRef.current) {
-				clearInterval(autoSwitchTimerRef.current)
-				autoSwitchTimerRef.current = null
-			}
-			return
-		}
+	useLayoutEffect(() => {
+		if (!shouldRender) return
 
 		let cancelled = false
-		let cancelInit: (() => void) | null = null
+		let currentModelIndex = 0
+		let autoSwitchTimer: number | undefined
 		let cancelPreload: (() => void) | null = null
 
 		async function initWidget() {
@@ -171,25 +152,31 @@ export default function Live2DWidget() {
 
 				if (cancelled) return
 
-				const schedulePreload = () => {
+				// 每次切换后重新计时：5 分钟后自动换下一个，提前 PRELOAD_LEAD 预取它
+				const scheduleNextSwitch = () => {
 					if (cancelled || models.length < 2) return
 					cancelPreload?.()
-					cancelPreload = scheduleIdle(() => {
-						const next = models[(currentModelIndexRef.current + 1) % models.length]
-						if (next) void preloadModel(next.path).catch(() => undefined)
-					}, 4000)
+					window.clearTimeout(autoSwitchTimer)
+
+					const preloadTimer = window.setTimeout(() => {
+						cancelPreload = scheduleIdle(() => {
+							const next = models[(currentModelIndex + 1) % models.length]
+							if (next) void preloadModel(next.path).catch(() => undefined)
+						}, 5000)
+					}, AUTO_SWITCH_INTERVAL - PRELOAD_LEAD)
+					cancelPreload = () => window.clearTimeout(preloadTimer)
+
+					autoSwitchTimer = window.setTimeout(() => switchTo(currentModelIndex + 1), AUTO_SWITCH_INTERVAL)
 				}
 
 				// 统一切换入口：菜单按钮与定时器都走这里，保证索引一致
 				const switchTo = (index: number) => {
 					const next = ((index % models.length) + models.length) % models.length
-					currentModelIndexRef.current = next
-					widgetRef.current
-						?.switchModel?.(next)
-						?.then(() => schedulePreload())
-						.catch(err => {
-							console.error('[Live2DWidget] 切换模型失败:', err)
-						})
+					currentModelIndex = next
+					scheduleNextSwitch()
+					widget.switchModel(next).catch(err => {
+						console.error('[Live2DWidget] 切换模型失败:', err)
+					})
 				}
 
 				// 只保留“切换模型”和“休息”，去掉默认的 About（详细信息）
@@ -199,7 +186,7 @@ export default function Live2DWidget() {
 								{
 									icon: 'mdi:shuffle-variant',
 									label: '切换模型',
-									onClick: () => switchTo(currentModelIndexRef.current + 1)
+									onClick: () => switchTo(currentModelIndex + 1)
 								}
 							]
 						: []
@@ -224,66 +211,49 @@ export default function Live2DWidget() {
 						}
 					})),
 					position: 'bottom-left',
-					size: { width: 350, height: 400 },
+					size: WIDGET_SIZE,
 					transitionType: 'fade',
 					transitionDuration: 800,
 					primaryColor: 'rgba(111, 209, 66, 0.9)',
 					menus: { items: menuItems }
 				})
 
-				if (cancelled) {
-					widget.destroy()
-					return
-				}
-
 				widgetRef.current = widget
-
-				// 覆写 container 样式：固定在左侧 3/7 处
-				// createWidget 是同步创建 DOM 的，但 canvas 可能需要一帧才插入
-				// 先尝试直接查找，找不到就用 requestAnimationFrame 等一帧
-				if (!overrideContainerPosition()) {
-					requestAnimationFrame(() => {
-						if (!cancelled) overrideContainerPosition()
+				const container = widget.l2d.getCanvas().parentElement
+				if (container) {
+					Object.assign(container.style, {
+						top: WIDGET_TOP,
+						left: `${WIDGET_LEFT}px`,
+						bottom: 'auto',
+						transform: 'translateY(-50%)',
+						zIndex: '40'
 					})
 				}
-
-				schedulePreload()
-
-				// 自动切换定时器——每五分钟换一个模型
-				currentModelIndexRef.current = 0
-				if (autoSwitchTimerRef.current) clearInterval(autoSwitchTimerRef.current)
-				if (models.length > 1) {
-					autoSwitchTimerRef.current = setInterval(() => {
-						switchTo(currentModelIndexRef.current + 1)
-					}, AUTO_SWITCH_INTERVAL)
-				}
+				scheduleNextSwitch()
 			} catch (err) {
 				console.error('[Live2DWidget] 初始化失败:', err)
 			}
 		}
 
 		// 等首屏渲染完再初始化模型，避免下载模型资源阻塞页面出现。
-		cancelInit = scheduleIdle(() => {
+		const cancelInit = scheduleIdle(() => {
 			void initWidget()
 		}, 1200)
 
 		return () => {
 			cancelled = true
-			cancelInit?.()
+			cancelInit()
 			cancelPreload?.()
-			if (autoSwitchTimerRef.current) {
-				clearInterval(autoSwitchTimerRef.current)
-				autoSwitchTimerRef.current = null
-			}
+			window.clearTimeout(autoSwitchTimer)
 			if (widgetRef.current) {
-				widgetRef.current.destroy?.()
+				// destroy 会等待 800ms 退场动画，先隐藏整个容器，避免遮挡或拦截正文点击。
+				const container = widgetRef.current.l2d.getCanvas().parentElement
+				if (container) container.style.display = 'none'
+				void widgetRef.current.destroy()
 				widgetRef.current = null
 			}
 		}
-		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [shouldRender])
-
-	if (!shouldRender) return null
+	}, [shouldRender, models])
 
 	return null
 }

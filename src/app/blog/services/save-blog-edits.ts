@@ -1,74 +1,116 @@
 import { toast } from 'sonner'
 import { GITHUB_CONFIG } from '@/consts'
 import { getAuthToken } from '@/lib/auth'
-import { createBlob, createCommit, createTree, getRef, listRepoFilesRecursive, toBase64Utf8, type TreeItem, updateRef } from '@/lib/github-client'
-import type { BlogIndexItem } from '@/lib/blog-index'
+import { readBlogsIndex, serializeBlogsIndex } from '@/lib/blog-index'
+import { INDEX_PATH } from '@/lib/blog-index-data'
+import {
+	createCommit,
+	createTree,
+	getRef,
+	listRepoFilesRecursive,
+	readTextFileFromRepo,
+	type TreeItem,
+	updateRef,
+	withGitFastForwardRetry
+} from '@/lib/github-client'
+import { getChanges, mergeBlogEdits, type BlogEdits } from './blog-edits'
 
-export async function saveBlogEdits(originalItems: BlogIndexItem[], nextItems: BlogIndexItem[], categories: string[]): Promise<void> {
-	const removedSlugs = originalItems.filter(item => !nextItems.some(next => next.slug === item.slug)).map(item => item.slug)
-	const uniqueRemoved = Array.from(new Set(removedSlugs.filter(Boolean)))
+const { OWNER, REPO, BRANCH } = GITHUB_CONFIG
+const REF = `heads/${BRANCH}`
+const CATEGORIES_PATH = 'public/blogs/categories.json'
 
-	const token = await getAuthToken()
-
-	toast.info('正在获取分支信息...')
-	const refData = await getRef(token, GITHUB_CONFIG.OWNER, GITHUB_CONFIG.REPO, `heads/${GITHUB_CONFIG.BRANCH}`)
-	const latestCommitSha = refData.sha
-
-	const treeItems: TreeItem[] = []
-
-	for (const slug of uniqueRemoved) {
-		toast.info(`正在收集 ${slug} 文件...`)
-		const basePath = `public/blogs/${slug}`
-		const files = await listRepoFilesRecursive(token, GITHUB_CONFIG.OWNER, GITHUB_CONFIG.REPO, basePath, GITHUB_CONFIG.BRANCH)
-
-		for (const path of files) {
-			treeItems.push({
-				path,
-				mode: '100644',
-				type: 'blob',
-				sha: null
-			})
-		}
+function parseFile(text: string | null, path: string): unknown {
+	if (text === null) throw new Error(`${path} 不存在或无权读取（404）`)
+	if (!text.trim()) throw new Error(`${path} 内容为空`)
+	try {
+		return JSON.parse(text)
+	} catch {
+		throw new Error(`${path} 格式损坏`)
 	}
-
-	toast.info('正在更新索引...')
-	const sortedItems = [...nextItems].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
-	const indexJson = JSON.stringify(sortedItems, null, 2)
-	const indexBlob = await createBlob(token, GITHUB_CONFIG.OWNER, GITHUB_CONFIG.REPO, toBase64Utf8(indexJson), 'base64')
-	treeItems.push({
-		path: 'public/blogs/index.json',
-		mode: '100644',
-		type: 'blob',
-		sha: indexBlob.sha
-	})
-
-	toast.info('正在更新分类...')
-	const uniqueCategories = Array.from(new Set(categories.map(c => c.trim()).filter(Boolean)))
-	const categoriesJson = JSON.stringify({ categories: uniqueCategories }, null, 2)
-	const categoriesBlob = await createBlob(token, GITHUB_CONFIG.OWNER, GITHUB_CONFIG.REPO, toBase64Utf8(categoriesJson), 'base64')
-	treeItems.push({
-		path: 'public/blogs/categories.json',
-		mode: '100644',
-		type: 'blob',
-		sha: categoriesBlob.sha
-	})
-
-	toast.info('正在创建提交...')
-	const treeData = await createTree(token, GITHUB_CONFIG.OWNER, GITHUB_CONFIG.REPO, treeItems, latestCommitSha)
-	const actionLabels: string[] = []
-	if (uniqueRemoved.length > 0) {
-		actionLabels.push(`删除:${uniqueRemoved.join(',')}`)
-	}
-	actionLabels.push('更新索引')
-	if (uniqueCategories.length > 0) {
-		actionLabels.push('更新分类')
-	}
-	const commitLabel = actionLabels.join(' | ')
-	const commitData = await createCommit(token, GITHUB_CONFIG.OWNER, GITHUB_CONFIG.REPO, commitLabel, treeData.sha, [latestCommitSha])
-
-	toast.info('正在更新分支...')
-	await updateRef(token, GITHUB_CONFIG.OWNER, GITHUB_CONFIG.REPO, `heads/${GITHUB_CONFIG.BRANCH}`, commitData.sha)
-
-	toast.success('保存成功！请等待页面部署后刷新')
 }
 
+function parseCategories(text: string | null) {
+	const data = parseFile(text, CATEGORIES_PATH)
+	if (!data || typeof data !== 'object') throw new Error(`${CATEGORIES_PATH} 格式错误`)
+	const categories = Array.isArray(data) ? data : 'categories' in data && data.categories
+	if (!Array.isArray(categories) || categories.some(name => typeof name !== 'string' || !name.trim()) || new Set(categories).size !== categories.length) {
+		throw new Error(`${CATEGORIES_PATH} 分类格式错误或重复`)
+	}
+	return {
+		categories,
+		serialize: (next: string[]) => JSON.stringify(Array.isArray(data) ? next : { ...data, categories: next }, null, 2)
+	}
+}
+
+function parseConfig(text: string | null, path: string) {
+	const config = parseFile(text, path)
+	if (!config || typeof config !== 'object' || Array.isArray(config) || ('category' in config && typeof config.category !== 'string')) {
+		throw new Error(`${path} 配置格式错误`)
+	}
+	return config
+}
+
+function writeFile(path: string, content: string): TreeItem {
+	return { path, mode: '100644', type: 'blob', content }
+}
+
+export async function saveBlogEdits(edits: BlogEdits): Promise<boolean> {
+	const changes = getChanges(edits)
+	const { removals, assignments, categoriesChanged } = changes
+	if (!removals.length && !assignments.size && !categoriesChanged) {
+		toast.info('没有需要保存的改动')
+		return false
+	}
+	if (removals.length) {
+		const names = removals.map(item => `《${item.title}》（${item.slug}）`).join('\n')
+		if (!window.confirm(`确认删除以下 ${removals.length} 篇文章及目录内的所有文件并保存？\n${names}`)) return false
+	}
+
+	const token = await getAuthToken()
+	toast.info('正在核对仓库中的最新文章和分类...')
+	// 每次重试都从同一提交读取完整数据，再应用最初确认过的改动。
+	await withGitFastForwardRetry(async () => {
+		const { sha } = await getRef(token, OWNER, REPO, REF)
+		const read = (path: string) => readTextFileFromRepo(token, OWNER, REPO, path, sha)
+		const [items, categoryFile] = await Promise.all([readBlogsIndex(token, OWNER, REPO, sha), read(CATEGORIES_PATH).then(parseCategories)])
+		const merged = mergeBlogEdits(edits, changes, { items, categories: categoryFile.categories })
+		const tree: TreeItem[] = []
+
+		for (const [slug, snapshot] of edits.deleted) {
+			const base = `public/blogs/${slug}`
+			const configPath = `${base}/config.json`
+			const [files, markdown, config] = await Promise.all([
+				listRepoFilesRecursive(token, OWNER, REPO, base, sha),
+				read(`${base}/index.md`),
+				read(configPath).then(text => parseConfig(text, configPath))
+			])
+			if (!files.includes(`${base}/index.md`) || !files.includes(configPath) || files.some(path => !path.startsWith(`${base}/`))) {
+				throw new Error(`文章「${slug}」目录异常，已停止删除`)
+			}
+			if (markdown !== snapshot.markdown || JSON.stringify(config) !== JSON.stringify(snapshot.config)) {
+				throw new Error(`待删除文章「${slug}」正文或配置已变更，请刷新后重试`)
+			}
+			for (const path of files) tree.push({ path, mode: '100644', type: 'blob', sha: null })
+		}
+
+		for (const [slug, { before, category }] of assignments) {
+			const path = `public/blogs/${slug}/config.json`
+			const config = parseConfig(await read(path), path)
+			// 旧文可能只在索引中设置了分类，不能把缺少 category 当成冲突。
+			if ('category' in config && config.category !== before && config.category !== category) {
+				throw new Error(`文章「${slug}」配置中的分类已变更，请刷新后重试`)
+			}
+			tree.push(writeFile(path, JSON.stringify({ ...config, category }, null, 2)))
+		}
+		if (removals.length || assignments.size) tree.push(writeFile(INDEX_PATH, serializeBlogsIndex(merged.items)))
+		if (categoriesChanged) tree.push(writeFile(CATEGORIES_PATH, categoryFile.serialize(merged.categories)))
+
+		const { sha: treeSha } = await createTree(token, OWNER, REPO, tree, sha)
+		const message = removals.length ? `更新文章列表，删除：${removals.map(item => item.slug).join(', ')}` : '更新文章分类'
+		const commit = await createCommit(token, OWNER, REPO, message, treeSha, [sha])
+		await updateRef(token, OWNER, REPO, REF, commit.sha)
+	})
+
+	toast.success('保存成功！请等待页面部署后刷新')
+	return true
+}

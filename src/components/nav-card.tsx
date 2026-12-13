@@ -139,7 +139,7 @@ export default function NavCard() {
 						</>
 					)}
 
-					<Link className='flex items-center gap-3' href='/'>
+					<Link className='flex items-center gap-3' href='/' aria-label={form === 'full' ? undefined : '首页'}>
 						<Image src='/images/avatar.png' alt='avatar' width={40} height={40} style={{ boxShadow: ' 0 12px 20px -5px #E2D9CE' }} className='rounded-full' />
 						{form === 'full' && <span className='font-averia mt-1 text-2xl leading-none font-medium'>{siteContent.meta.title}</span>}
 						
@@ -176,6 +176,9 @@ export default function NavCard() {
 									<Link
 										key={item.href}
 										href={item.href}
+										aria-label={form === 'icons' ? item.label : undefined}
+										title={form === 'icons' ? item.label : undefined}
+										aria-current={activeIndex === index ? 'page' : undefined}
 										className={cn('text-secondary text-md relative z-10 flex items-center gap-3 rounded-full px-5 py-3', form === 'icons' && 'p-0')}
 										onMouseEnter={() => setHoveredIndex(index)}>
 										<div className='flex h-7 w-7 items-center justify-center'>

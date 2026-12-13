@@ -5,6 +5,7 @@ const path = require('path')
 // 扫描 public/blogs/index.json 及各文章 index.md,
 // 生成 public/search-index.json (slug, title, tags, summary, date, contentText, headings)。
 // 构建期执行,随部署更新;客户端首次唤起命令面板或访问 /search 时懒加载。
+// 隐藏文章不进索引:索引是公开文件,写进去等于把全文公开列出。
 
 const ROOT = path.join(__dirname, '..')
 const BLOGS_DIR = path.join(ROOT, 'public', 'blogs')
@@ -88,7 +89,7 @@ function main() {
 
   for (const item of blogIndex) {
     const slug = item.slug
-    if (!slug) {
+    if (!slug || item.hidden) {
       skipped++
       continue
     }

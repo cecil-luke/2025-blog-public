@@ -2,7 +2,8 @@ export const INIT_DELAY = 0.3
 export const ANIMATION_DELAY = 0.1
 export const CARD_SPACING = 36
 export const CARD_SPACING_SM = 24
-export const BLOG_SLUG_KEY = process.env.BLOG_SLUG_KEY || ''
+// 点赞计数的 slug 前缀；在浏览器里读取，必须带 NEXT_PUBLIC_ 才会被打包进去
+export const BLOG_SLUG_KEY = process.env.NEXT_PUBLIC_BLOG_SLUG_KEY || ''
 
 /**
  * GitHub 仓库配置

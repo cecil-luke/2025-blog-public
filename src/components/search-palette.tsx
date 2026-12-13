@@ -10,7 +10,7 @@ import { HighlightText } from '@/components/highlight-text'
 import { useSize } from '@/hooks/use-size'
 import { cn } from '@/lib/utils'
 import Link from 'next/link'
-import dayjs from 'dayjs'
+import { blogDate } from '@/lib/blog-date'
 
 const RECENT_SEARCH_KEY = 'dsh-recent-searches'
 const MAX_RECENT = 5
@@ -50,7 +50,7 @@ function saveRecentSearch(query: string) {
 export function SearchPalette({ open, onClose }: SearchPaletteProps) {
 	const router = useRouter()
 	const { maxSM } = useSize()
-	const { items, loading } = useSearchIndex()
+	const { items, loading } = useSearchIndex(open)
 
 	const [query, setQuery] = useState('')
 	const [debouncedQuery, setDebouncedQuery] = useState('')
@@ -125,6 +125,8 @@ export function SearchPalette({ open, onClose }: SearchPaletteProps) {
 	// 全局快捷键 Cmd/Ctrl+K
 	useEffect(() => {
 		const handler = (e: KeyboardEvent) => {
+			// 编辑器等组件已经处理过（如 Cmd+K 插入链接）时不再弹出搜索
+			if (e.defaultPrevented) return
 			if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
 				e.preventDefault()
 				// 由父组件控制 open 状态，这里触发自定义事件
@@ -280,7 +282,7 @@ export function SearchPalette({ open, onClose }: SearchPaletteProps) {
 														</div>
 													)}
 													<div className='text-secondary mt-1 flex items-center gap-2 text-xs'>
-														<span>{dayjs(result.date).format('YYYY-MM-DD')}</span>
+														<span>{blogDate(result.date).format('YYYY-MM-DD')}</span>
 														{result.tags.slice(0, 3).map(tag => (
 															<span key={tag}>#<HighlightText text={tag} query={debouncedQuery} /></span>
 														))}

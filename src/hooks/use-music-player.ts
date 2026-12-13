@@ -80,6 +80,8 @@ export function useMusicPlayer(enabled = true): MusicPlayerState {
 		if (!enabled) return
 		if (!audioRef.current) {
 			audioRef.current = new Audio()
+			// 点播放前不下载音频（单首就有几 MB）
+			audioRef.current.preload = 'none'
 		}
 
 		const audio = audioRef.current

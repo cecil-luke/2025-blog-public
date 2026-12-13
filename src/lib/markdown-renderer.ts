@@ -1,5 +1,5 @@
 import { Marked, Renderer } from 'marked'
-import type { Tokens } from 'marked'
+import type { Token, Tokens } from 'marked'
 
 export type TocItem = { id: string; text: string; level: number }
 
@@ -118,28 +118,32 @@ function loadShiki(): Promise<ShikiHighlighter | null> {
 }
 
 // Lazy load katex to handle environments where it's not available (e.g., Cloudflare Workers)
-let katexModule: typeof import('katex') | null = null
-let katexLoadAttempted = false
+let katexPromise: Promise<Pick<typeof import('katex'), 'renderToString'> | null> | undefined
 
-async function loadKatex() {
-	if (katexModule) return katexModule
-	if (katexLoadAttempted) return null
-	katexLoadAttempted = true
-
-	try {
-		// katex is published as CJS; depending on bundler/runtime the dynamic import
-		// may return either the exports object directly or as `default`.
-		const mod: any = await import('katex')
-		katexModule = (mod?.default ?? mod) as any
-		return katexModule
-	} catch (error) {
-		console.warn('Failed to load katex module:', error)
-		return null
-	}
+function loadKatex() {
+	// 多篇文章并行预渲染时等待同一个导入，避免后来的文章在模块尚未就绪时漏掉公式。
+	return (katexPromise ??= import('katex')
+		.then(mod => mod.default ?? mod)
+		.catch(error => {
+			console.warn('Failed to load katex module:', error)
+			return null
+		}))
 }
 
 function escapeHtml(value: string): string {
 	return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;')
+}
+
+/** 行内 token 的纯文本（目录用）：去掉强调、链接等标记，丢弃 HTML 和脚注引用 */
+function inlineTokensToText(tokens: Token[] | undefined): string {
+	if (!tokens) return ''
+	return tokens
+		.map(token => {
+			if (token.type === 'html' || token.type === 'footnoteRef') return ''
+			if ('tokens' in token && token.tokens?.length) return inlineTokensToText(token.tokens)
+			return 'text' in token && typeof token.text === 'string' ? token.text : ''
+		})
+		.join('')
 }
 
 /** Drop YAML fences (including after a heading) so `---` is not a setext underline. */
@@ -261,7 +265,7 @@ export async function renderMarkdown(markdown: string): Promise<MarkdownRenderRe
 	const hasCodeFence = /\`\`\`|~~~/.test(source)
 	const hasMathDollar = source.includes('$')
 
-	const codeBlockMap = new Map<string, { html: string; original: string; index: number }>()
+	const codeBlockMap = new Map<Tokens.Code, number>()
 	const codeBlocks: CodeBlockData[] = []
 	const toc: TocItem[] = []
 	const [shiki, katex] = await Promise.all([hasCodeFence ? loadShiki() : Promise.resolve(null), hasMathDollar ? loadKatex() : Promise.resolve(null)])
@@ -269,17 +273,17 @@ export async function renderMarkdown(markdown: string): Promise<MarkdownRenderRe
 	const renderer = new Renderer()
 	const instance = new Marked({ gfm: true })
 
-	renderer.heading = (token: Tokens.Heading) => {
+	// 普通 function：marked 调用时 this 是它内部的 renderer，this.parser 才能解析行内 token
+	renderer.heading = function (this: Renderer, token: Tokens.Heading) {
 		const id = ((token as Tokens.Heading & { __tocId?: string }).__tocId as string) || slugify(token.text)
-		return `<h${token.depth} id="${id}">${token.text}</h${token.depth}>`
+		return `<h${token.depth} id="${id}">${this.parser.parseInline(token.tokens)}</h${token.depth}>`
 	}
 
 	renderer.code = (token: Tokens.Code) => {
-		const codeData = codeBlockMap.get(token.text)
-		if (codeData) {
-			return `<pre data-code-index="${codeData.index}">${codeData.html}</pre>`
-		}
-		return `<code>${escapeHtml(token.text)}</code>`
+		// 高亮 HTML 只保存到 codeBlocks，供 MarkdownContent 按索引渲染，避免解析两次。
+		const index = codeBlockMap.get(token)
+		if (index !== undefined) return `<pre data-code-index="${index}"></pre>`
+		return `<pre><code>${escapeHtml(token.text)}</code></pre>`
 	}
 
 	renderer.listitem = (token: Tokens.ListItem) => {
@@ -459,8 +463,9 @@ export async function renderMarkdown(markdown: string): Promise<MarkdownRenderRe
 					const match = src.match(/^\$([^\n$]+?)\$/)
 					if (!match) return
 
+					// Pandoc 规则：$ 内侧不能紧挨空白，结尾 $ 后不能紧跟数字，避免把「$5 到 $10」当成公式
 					const inner = match[1]
-					if (!inner || !inner.trim()) return
+					if (/^\s|\s$/.test(inner) || /^\d/.test(src.slice(match[0].length))) return
 
 					return {
 						type: 'mathInline',
@@ -481,10 +486,10 @@ export async function renderMarkdown(markdown: string): Promise<MarkdownRenderRe
 	function extractHeadings(tokenList: typeof tokens) {
 		for (const token of tokenList) {
 			if (token.type === 'heading') {
-				const text = token.text
-				const id = slugifyUnique(text, usedIds)
+				// id 仍按原始文本生成，已有文章的锚点链接不变
+				const id = slugifyUnique(token.text, usedIds)
 				;(token as Tokens.Heading & { __tocId?: string }).__tocId = id
-				toc.push({ id, text, level: token.depth })
+				toc.push({ id, text: inlineTokensToText(token.tokens) || token.text, level: token.depth })
 			}
 			if ('tokens' in token && token.tokens) {
 				extractHeadings(token.tokens as typeof tokens)
@@ -494,31 +499,33 @@ export async function renderMarkdown(markdown: string): Promise<MarkdownRenderRe
 	extractHeadings(tokens)
 	assignFootnoteMeta(tokens as FootnoteMetaToken[])
 
-	for (const token of tokens) {
-		if (token.type === 'code') {
-			const codeToken = token as Tokens.Code
-			const originalCode = codeToken.text
-			const index = codeBlocks.length
-			let html = ''
+	// 列表、引用里的代码块也要高亮，所以遍历整棵 token 树而不只是顶层
+	const codeTokens: Tokens.Code[] = []
+	instance.walkTokens(tokens, token => {
+		if (token.type === 'code') codeTokens.push(token as Tokens.Code)
+	})
 
-			if (shiki) {
-				try {
-					const lang = codeToken.lang === 'svg' ? 'xml' : codeToken.lang || 'text'
-					html = await shiki.codeToHtml(originalCode, {
-						lang,
-						theme: 'one-light'
-					})
-				} catch {
-					html = ''
-				}
+	for (const codeToken of codeTokens) {
+		const originalCode = codeToken.text
+		const index = codeBlocks.length
+		let html = ''
+
+		if (shiki) {
+			try {
+				const lang = codeToken.lang === 'svg' ? 'xml' : codeToken.lang || 'text'
+				html = await shiki.codeToHtml(originalCode, {
+					lang,
+					theme: 'one-light'
+				})
+			} catch {
+				html = ''
 			}
-			if (!html) {
-				html = `<pre><code>${escapeHtml(originalCode)}</code></pre>`
-			}
-			codeBlocks.push({ code: originalCode, html, lang: codeToken.lang || undefined })
-			codeBlockMap.set(`__SHIKI_CODE_${index}__`, { html, original: originalCode, index })
-			codeToken.text = `__SHIKI_CODE_${index}__`
 		}
+		if (!html) {
+			html = `<pre><code>${escapeHtml(originalCode)}</code></pre>`
+		}
+		codeBlocks.push({ code: originalCode, html, lang: codeToken.lang || undefined })
+		codeBlockMap.set(codeToken, index)
 	}
 
 	const html = (instance.parser(tokens) as string) || ''

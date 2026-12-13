@@ -1,12 +1,13 @@
 import { toBase64Utf8, getRef, createTree, createCommit, updateRef, createBlob, type TreeItem } from '@/lib/github-client'
 import { fileToBase64NoPrefix, hashFileSHA256 } from '@/lib/file-utils'
-import { prepareBlogsIndex } from '@/lib/blog-index'
+import { findSlugConflict, readBlogsIndex, serializeBlogsIndex, upsertBlogIndexItem } from '@/lib/blog-index'
 import { getAuthToken } from '@/lib/auth'
+import { validateSlug } from '@/lib/slug'
 import { GITHUB_CONFIG } from '@/consts'
 import type { ImageItem } from '../types'
 import { getFileExt } from '@/lib/utils'
 import { toast } from 'sonner'
-import { formatDateTimeLocal } from '../stores/write-store'
+import { formatDateTimeLocal, toBlogDateTime } from '@/lib/blog-date'
 
 export type PushBlogParams = {
 	form: {
@@ -23,23 +24,44 @@ export type PushBlogParams = {
 	images?: ImageItem[]
 	mode?: 'create' | 'edit'
 	originalSlug?: string | null
+	signal?: AbortSignal
+	/** 进度提示复用同一个 toast，调用方用同一个 id 显示最终结果 */
+	toastId?: string | number
 }
 
 export async function pushBlog(params: PushBlogParams): Promise<void> {
-	const { form, cover, images, mode = 'create', originalSlug } = params
-
-	if (!form?.slug) throw new Error('需要 slug')
-
-	if (mode === 'edit' && originalSlug && originalSlug !== form.slug) {
-		throw new Error('编辑模式下不支持修改 slug，请保持原 slug 不变')
+	const { form, cover, images, mode = 'create', originalSlug, toastId, signal } = params
+	const progress = (message: string) => {
+		signal?.throwIfAborted()
+		toast.loading(message, { id: toastId })
 	}
 
-	// 获取认证 token（自动从全局认证状态获取）
-	const token = await getAuthToken()
+	if (mode === 'edit') {
+		if (!form?.slug) throw new Error('需要 slug')
+		if (originalSlug && originalSlug !== form.slug) {
+			throw new Error('编辑模式下不支持修改 slug，请保持原 slug 不变')
+		}
+	} else {
+		const slugError = validateSlug(form?.slug || '')
+		if (slugError) throw new Error(slugError)
+	}
+	if (!form.title?.trim()) throw new Error('请填写标题')
 
-	toast.info('正在获取分支信息...')
+	const dateStr = toBlogDateTime(form.date || formatDateTimeLocal())
+	progress('正在连接 GitHub...')
+	const token = await getAuthToken()
+	signal?.throwIfAborted()
 	const refData = await getRef(token, GITHUB_CONFIG.OWNER, GITHUB_CONFIG.REPO, `heads/${GITHUB_CONFIG.BRANCH}`)
+	signal?.throwIfAborted()
 	const latestCommitSha = refData.sha
+
+	// 先读索引：新建时 slug 撞了已有文章就立刻停下，免得白传图片、更别覆盖旧文
+	const blogsIndex = await readBlogsIndex(token, GITHUB_CONFIG.OWNER, GITHUB_CONFIG.REPO, latestCommitSha)
+	signal?.throwIfAborted()
+	if (mode === 'create') {
+		const conflict = findSlugConflict(blogsIndex, form.slug)
+		if (conflict) throw new Error(`slug「${form.slug}」已被文章《${conflict.title || conflict.slug}》使用，请换一个`)
+	}
 
 	const basePath = `public/blogs/${form.slug}`
 	const commitMessage = mode === 'edit' ? `更新文章: ${form.slug}` : `新增文章: ${form.slug}`
@@ -59,8 +81,6 @@ export async function pushBlog(params: PushBlogParams): Promise<void> {
 		allLocalImages.push({ img: cover, id: cover.id })
 	}
 
-	toast.info('正在准备文件...')
-
 	const uploadedHashes = new Set<string>()
 	let mdToUpload = form.md
 	let coverPath: string | undefined
@@ -70,7 +90,7 @@ export async function pushBlog(params: PushBlogParams): Promise<void> {
 
 	// process all images
 	if (allLocalImages.length > 0) {
-		toast.info('正在上传图片...')
+		let uploaded = 0
 		for (const { img, id } of allLocalImages) {
 			const hash = img.hash || (await hashFileSHA256(img.file))
 			const ext = getFileExt(img.file.name)
@@ -78,8 +98,11 @@ export async function pushBlog(params: PushBlogParams): Promise<void> {
 			const publicPath = `/blogs/${form.slug}/${filename}`
 
 			if (!uploadedHashes.has(hash)) {
+				uploaded++
+				progress(`正在上传图片 ${uploaded}/${allLocalImages.length}...`)
 				const path = `${basePath}/${filename}`
 				const contentBase64 = await fileToBase64NoPrefix(img.file)
+				signal?.throwIfAborted()
 				// create blob for image
 				const blobData = await createBlob(token, GITHUB_CONFIG.OWNER, GITHUB_CONFIG.REPO, contentBase64, 'base64')
 				treeItems.push({
@@ -107,7 +130,7 @@ export async function pushBlog(params: PushBlogParams): Promise<void> {
 		coverPath = cover.url
 	}
 
-	toast.info('正在创建文件...')
+	progress('正在提交文章...')
 
 	// create blob for index.md
 	const mdBlob = await createBlob(token, GITHUB_CONFIG.OWNER, GITHUB_CONFIG.REPO, toBase64Utf8(mdToUpload), 'base64')
@@ -118,8 +141,10 @@ export async function pushBlog(params: PushBlogParams): Promise<void> {
 		sha: mdBlob.sha
 	})
 
+	// 编辑器里的空分类不覆盖索引里已有的分类（部分旧文只在索引中有分类）。
+	const category = form.category?.trim() || blogsIndex.find(item => item.slug === form.slug)?.category
+
 	// create blob for config.json
-	const dateStr = form.date || formatDateTimeLocal()
 	const config = {
 		title: form.title,
 		tags: form.tags,
@@ -127,9 +152,10 @@ export async function pushBlog(params: PushBlogParams): Promise<void> {
 		summary: form.summary,
 		cover: coverPath,
 		hidden: form.hidden,
-		category: form.category
+		...(category ? { category } : {})
 	}
 
+	signal?.throwIfAborted()
 	const configBlob = await createBlob(token, GITHUB_CONFIG.OWNER, GITHUB_CONFIG.REPO, toBase64Utf8(JSON.stringify(config, null, 2)), 'base64')
 	treeItems.push({
 		path: `${basePath}/config.json`,
@@ -138,12 +164,8 @@ export async function pushBlog(params: PushBlogParams): Promise<void> {
 		sha: configBlob.sha
 	})
 
-	// prepare and create blob for blogs index
-	const indexJson = await prepareBlogsIndex(
-		token,
-		GITHUB_CONFIG.OWNER,
-		GITHUB_CONFIG.REPO,
-		{
+	const indexJson = serializeBlogsIndex(
+		upsertBlogIndexItem(blogsIndex, {
 			slug: form.slug,
 			title: form.title,
 			tags: form.tags,
@@ -151,10 +173,10 @@ export async function pushBlog(params: PushBlogParams): Promise<void> {
 			summary: form.summary,
 			cover: coverPath,
 			hidden: form.hidden,
-			category: form.category
-		},
-		GITHUB_CONFIG.BRANCH
+			...(category ? { category } : {})
+		})
 	)
+	signal?.throwIfAborted()
 	const indexBlob = await createBlob(token, GITHUB_CONFIG.OWNER, GITHUB_CONFIG.REPO, toBase64Utf8(indexJson), 'base64')
 	treeItems.push({
 		path: 'public/blogs/index.json',
@@ -163,17 +185,10 @@ export async function pushBlog(params: PushBlogParams): Promise<void> {
 		sha: indexBlob.sha
 	})
 
-	// create tree
-	toast.info('正在创建文件树...')
+	signal?.throwIfAborted()
 	const treeData = await createTree(token, GITHUB_CONFIG.OWNER, GITHUB_CONFIG.REPO, treeItems, latestCommitSha)
-
-	// create commit
-	toast.info('正在创建提交...')
+	signal?.throwIfAborted()
 	const commitData = await createCommit(token, GITHUB_CONFIG.OWNER, GITHUB_CONFIG.REPO, commitMessage, treeData.sha, [latestCommitSha])
-
-	// update branch reference
-	toast.info('正在更新分支...')
+	signal?.throwIfAborted()
 	await updateRef(token, GITHUB_CONFIG.OWNER, GITHUB_CONFIG.REPO, `heads/${GITHUB_CONFIG.BRANCH}`, commitData.sha)
-
-	toast.success('发布成功！')
 }

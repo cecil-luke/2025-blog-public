@@ -3,14 +3,14 @@
 import { useRef } from 'react'
 import { motion } from 'motion/react'
 import { toast } from 'sonner'
-import { useWriteStore } from '../../stores/write-store'
+import { isCurrent, useWriteStore } from '../../stores/write-store'
 
 type CoverSectionProps = {
 	delay?: number
 }
 
 export function CoverSection({ delay = 0 }: CoverSectionProps) {
-	const { images, setCover, cover, addFiles } = useWriteStore()
+	const { images, setCover, cover, addFiles, session } = useWriteStore()
 	const fileInputRef = useRef<HTMLInputElement>(null)
 
 	const coverPreviewUrl = cover ? (cover.type === 'url' ? cover.url : cover.previewUrl) : null
@@ -49,8 +49,8 @@ export function CoverSection({ delay = 0 }: CoverSectionProps) {
 				return
 			}
 
-			const resultImages = await addFiles(imageFiles as unknown as FileList)
-			if (resultImages && resultImages.length > 0) {
+			const resultImages = await addFiles(imageFiles)
+			if (isCurrent(session) && resultImages.length > 0) {
 				// 使用第一个图片作为封面
 				setCover(resultImages[0])
 				toast.success('已设置封面')
@@ -68,7 +68,7 @@ export function CoverSection({ delay = 0 }: CoverSectionProps) {
 		if (!files || files.length === 0) return
 
 		const resultImages = await addFiles(files)
-		if (resultImages && resultImages.length > 0) {
+		if (isCurrent(session) && resultImages.length > 0) {
 			// 使用第一个图片作为封面
 			setCover(resultImages[0])
 			toast.success('已设置封面')

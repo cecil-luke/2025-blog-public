@@ -1,121 +1,155 @@
-'use client'
+import type { Metadata } from 'next'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import Link from 'next/link'
+import { notFound } from 'next/navigation'
+import blogIndex from '@/../public/blogs/index.json'
+import type { BlogIndexItem } from '@/app/blog/types'
+import siteContent from '@/config/site-content.json'
+import { RSS_PATH, absoluteUrl } from '@/lib/site-url'
+import { blogDate } from '@/lib/blog-date'
+import { newestFirst, validateBlogsIndex } from '@/lib/blog-index-data'
+import type { MarkdownRenderResult } from '@/lib/markdown-renderer'
+import { BlogArticle } from '@/components/blog-article'
+import { MarkdownContent } from '@/components/markdown-content'
+import { GiscusComments } from '@/components/giscus-comments'
+import BlogInteractions from './blog-page'
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { useParams, useRouter } from 'next/navigation'
-import dayjs from 'dayjs'
-import { motion } from 'motion/react'
-import { BlogPreview } from '@/components/blog-preview'
-import { loadBlog, type BlogConfig } from '@/lib/load-blog'
-import { useReadArticles } from '@/hooks/use-read-articles'
-import { useConfigStore } from '@/app/(home)/stores/config-store'
-import LiquidGrass from '@/components/liquid-grass'
-import { ReadingProgress } from '@/components/reading-progress'
+const blogs = validateBlogsIndex(blogIndex)
+const publicBlogs = blogs.filter(blog => !blog.hidden).sort((a, b) => newestFirst(a, b) || a.slug.localeCompare(b.slug))
 
-export default function Page() {
-	const params = useParams() as { id?: string | string[] }
-	const slug = Array.isArray(params?.id) ? params.id[0] : params?.id || ''
-	const router = useRouter()
-	const { markAsRead } = useReadArticles()
-	const { siteContent } = useConfigStore()
-	const hideEditButton = siteContent.hideEditButton ?? false
+type PageProps = { params: Promise<{ id: string }> }
 
-	const [blog, setBlog] = useState<{ config: BlogConfig; markdown: string; cover?: string } | null>(null)
-	const [error, setError] = useState<string | null>(null)
-	const [loading, setLoading] = useState<boolean>(true)
+// 文章随 git 推送重新部署，构建时就知道全部 slug；不在索引里的直接 404
+export const dynamicParams = false
 
-	useEffect(() => {
-		let cancelled = false
-		window.scrollTo({ top: 0, behavior: 'auto' })
-		async function run() {
-			if (!slug) return
-			try {
-				setLoading(true)
-				const blogData = await loadBlog(slug)
+export function generateStaticParams() {
+	return blogs.map(blog => ({ id: blog.slug }))
+}
 
-				if (!cancelled) {
-					setBlog(blogData)
-					setError(null)
-					markAsRead(slug)
-				}
-			} catch (e: any) {
-				if (!cancelled) setError(e?.message || '加载失败')
-			} finally {
-				if (!cancelled) setLoading(false)
+function findBlog(slug: string): BlogIndexItem | undefined {
+	return blogs.find(blog => blog.slug === slug)
+}
+
+function BlogNavigation({ slug }: { slug: string }) {
+	const index = publicBlogs.findIndex(blog => blog.slug === slug)
+	if (index < 0 || publicBlogs.length < 2) return null
+	const previous = publicBlogs[index - 1]
+	const next = publicBlogs[index + 1]
+	return (
+		<nav aria-label='文章导航' className='mt-12 grid gap-3 border-t pt-6 sm:grid-cols-2'>
+			{previous ? <BlogNavLink item={previous} direction='上一篇' /> : <div />}
+			{next ? <BlogNavLink item={next} direction='下一篇' /> : <div />}
+		</nav>
+	)
+}
+
+function BlogNavLink({ item, direction }: { item: BlogIndexItem; direction: '上一篇' | '下一篇' }) {
+	return (
+		<Link
+			href={`/blog/${item.slug}`}
+			prefetch={false}
+			className={`bg-card hover:border-brand/50 block rounded-xl border p-4 transition-colors ${direction === '下一篇' ? 'text-right' : ''}`}>
+			<span className='text-secondary text-xs'>{direction}</span>
+			<span className='mt-2 line-clamp-2 block font-medium'>{item.title || item.slug}</span>
+		</Link>
+	)
+}
+
+export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
+	const { id } = await params
+	const blog = findBlog(id)
+	if (!blog) return {}
+
+	const title = blog.title || blog.slug
+	const description = blog.summary || undefined
+	const url = `/blog/${blog.slug}`
+	const images = blog.cover ? [blog.cover] : undefined
+
+	return {
+		title,
+		description,
+		keywords: blog.tags,
+		// alternates / openGraph 会整体覆盖根布局的同名字段，RSS 和站点名要再带上
+		alternates: {
+			canonical: url,
+			types: { 'application/rss+xml': [{ url: RSS_PATH, title: siteContent.meta.title }] }
+		},
+		robots: blog.hidden ? { index: false, follow: false } : undefined,
+		openGraph: {
+			type: 'article',
+			siteName: siteContent.meta.title,
+			locale: 'zh_CN',
+			url,
+			title,
+			description,
+			publishedTime: blogDate(blog.date).toISOString(),
+			tags: blog.tags,
+			images
+		},
+		twitter: {
+			card: blog.cover ? 'summary_large_image' : 'summary',
+			title,
+			description,
+			images
+		}
+	}
+}
+
+async function getBody(slug: string): Promise<MarkdownRenderResult> {
+	if (process.env.NODE_ENV === 'development') {
+		const { renderMarkdown } = await import('@/lib/markdown-renderer')
+		return renderMarkdown(await readFile(join(process.cwd(), 'public/blogs', slug, 'index.md'), 'utf8'))
+	}
+	return JSON.parse(await readFile(join(process.cwd(), '.blog-cache', `${slug}.json`), 'utf8'))
+}
+
+export default async function Page({ params }: PageProps) {
+	const { id } = await params
+	const blog = findBlog(id)
+	if (!blog) notFound()
+	const { html, codeBlocks, toc, wordCount, readingMinutes } = await getBody(blog.slug)
+	const date = blogDate(blog.date)
+
+	const jsonLd = !blog.hidden
+		? {
+				'@context': 'https://schema.org',
+				'@type': 'BlogPosting',
+				headline: blog.title || blog.slug,
+				description: blog.summary || undefined,
+				datePublished: date.toISOString(),
+				image: blog.cover ? absoluteUrl(blog.cover) : undefined,
+				url: absoluteUrl(`/blog/${blog.slug}`),
+				keywords: blog.tags?.length ? blog.tags.join(', ') : undefined,
+				inLanguage: 'zh-CN',
+				author: { '@type': 'Person', name: siteContent.meta.username || siteContent.meta.title }
 			}
-		}
-		run()
-		return () => {
-			cancelled = true
-		}
-	}, [slug, markAsRead])
-
-	const title = useMemo(() => (blog?.config.title ? blog.config.title : slug), [blog?.config.title, slug])
-	const date = useMemo(() => dayjs(blog?.config.date).format('YYYY年 M月 D日'), [blog?.config.date])
-	const tags = blog?.config.tags || []
-
-	const handleEdit = useCallback(() => {
-		router.push(`/write/${slug}`)
-	}, [router, slug])
-
-	useEffect(() => {
-		const handleKeyDown = (e: KeyboardEvent) => {
-			if ((e.ctrlKey || e.metaKey) && e.key === ',') {
-				e.preventDefault()
-				handleEdit()
-			}
-		}
-
-		window.addEventListener('keydown', handleKeyDown)
-		return () => {
-			window.removeEventListener('keydown', handleKeyDown)
-		}
-	}, [handleEdit])
-
-	if (!slug) {
-		return <div className='text-secondary flex h-full items-center justify-center text-sm'>无效的链接</div>
-	}
-
-	if (loading) {
-		return <div className='text-secondary flex h-full items-center justify-center text-sm'>加载中...</div>
-	}
-
-	if (error) {
-		return <div className='flex h-full items-center justify-center text-sm text-red-500'>{error}</div>
-	}
-
-	if (!blog) {
-		return <div className='text-secondary flex h-full items-center justify-center text-sm'>文章不存在</div>
-	}
+		: null
 
 	return (
 		<>
-			<BlogPreview
-				key={slug}
-				markdown={blog.markdown}
-				title={title}
-				tags={tags}
-				date={date}
-				summary={blog.config.summary}
-				cover={blog.cover || undefined}
-				slug={slug}
-				showComments={!blog.config.hidden}
-				showEnhancements
-			/>
-			<ReadingProgress />
-
-			{!hideEditButton && (
-				<motion.button
-					initial={{ opacity: 0, scale: 0.6 }}
-					animate={{ opacity: 1, scale: 1 }}
-					whileHover={{ scale: 1.05 }}
-					whileTap={{ scale: 0.95 }}
-					onClick={handleEdit}
-					className='bg-card absolute top-4 right-6 z-10 rounded-xl border px-6 py-2 text-sm backdrop-blur-sm transition-colors max-sm:hidden'>
-					编辑
-				</motion.button>
-			)}
-
-			{slug === 'liquid-grass' && <LiquidGrass />}
+			{jsonLd && <script type='application/ld+json' dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd).replace(/</g, '\\u003c') }} />}
+			<BlogArticle
+				title={blog.title || id}
+				date={date.format('YYYY年 M月 D日')}
+				tags={blog.tags}
+				cover={blog.cover}
+				summary={blog.summary}
+				slug={id}
+				toc={toc}
+				wordCount={wordCount}
+				readingMinutes={readingMinutes}
+				footer={
+					!blog.hidden && (
+						<>
+							<BlogNavigation slug={id} />
+							<GiscusComments key={id} slug={id} />
+						</>
+					)
+				}>
+				<MarkdownContent html={html} codeBlocks={codeBlocks} />
+			</BlogArticle>
+			<BlogInteractions slug={id} />
 		</>
 	)
 }

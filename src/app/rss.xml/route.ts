@@ -4,12 +4,11 @@ import path from 'node:path'
 import siteContent from '@/config/site-content.json'
 import blogIndex from '@/../public/blogs/index.json'
 import type { BlogIndexItem } from '@/app/blog/types'
+import { RSS_PATH, SITE_URL } from '@/lib/site-url'
+import { blogDateMs } from '@/lib/blog-date'
 
-// 站点正式域名，可用环境变量 NEXT_PUBLIC_SITE_URL 覆盖
-const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL || 'https://lukias-blog.cc.cd'
-const FEED_PATH = '/rss.xml'
-const SITE_ORIGIN = SITE_URL.replace(/\/$/, '')
-const FEED_URL = `${SITE_ORIGIN}${FEED_PATH}`
+const SITE_ORIGIN = SITE_URL
+const FEED_URL = `${SITE_ORIGIN}${RSS_PATH}`
 const PUBLIC_DIR = path.join(process.cwd(), 'public')
 
 const blogs = blogIndex as BlogIndexItem[]
@@ -67,7 +66,7 @@ const serializeItem = (item: BlogIndexItem): string => {
 	const link = `${SITE_ORIGIN}/blog/${item.slug}`
 	const title = escapeXml(item.title || item.slug)
 	const description = wrapCdata(item.summary || '')
-	const pubDate = new Date(item.date).toUTCString()
+	const pubDate = new Date(blogDateMs(item.date)).toUTCString()
 	const categories = (item.tags || [])
 		.filter(Boolean)
 		.map(tag => `<category>${escapeXml(tag)}</category>`)
@@ -95,7 +94,7 @@ export function GET(): Response {
 	const description = siteContent.meta?.description || 'Latest updates from 2025 Blog'
 
 	const items = blogs
-		.filter(item => item?.slug)
+		.filter(item => item?.slug && !item.hidden)
 		.map(serializeItem)
 		.join('')
 

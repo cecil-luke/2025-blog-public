@@ -16,8 +16,11 @@ import { useCategories } from '@/hooks/use-categories'
 import { useReadArticles } from '@/hooks/use-read-articles'
 import { useAuthStore } from '@/hooks/use-auth'
 import { useConfigStore } from '@/app/(home)/stores/config-store'
+import { blogDate } from '@/lib/blog-date'
 import { readFileAsText } from '@/lib/file-utils'
+import { loadBlog, type LoadedBlog } from '@/lib/load-blog'
 import { cn } from '@/lib/utils'
+import type { BlogSnapshot } from './services/blog-edits'
 import { saveBlogEdits } from './services/save-blog-edits'
 import { Check, Search } from 'lucide-react'
 import { BlogCoverHoverPreview, useBlogCoverHover } from './components/blog-cover-hover'
@@ -32,8 +35,8 @@ function isDisplayMode(value: string | null): value is DisplayMode {
 }
 
 function BlogArchive() {
-	const { items, loading } = useBlogIndex()
-	const { categories: categoriesFromServer } = useCategories()
+	const { items, loading, error } = useBlogIndex()
+	const { categories: categoriesFromServer, loading: categoriesLoading, error: categoriesError } = useCategories()
 	const { isRead } = useReadArticles()
 	const { isAuth, setPrivateKey } = useAuthStore()
 	const { siteContent } = useConfigStore()
@@ -41,10 +44,13 @@ function BlogArchive() {
 	const enableCategories = siteContent.enableCategories ?? false
 
 	const keyInputRef = useRef<HTMLInputElement>(null)
-	const [editMode, setEditMode] = useState(false)
+	const [snapshot, setSnapshot] = useState<BlogSnapshot | null>(null)
+	const editMode = snapshot !== null
 	const [editableItems, setEditableItems] = useState<BlogIndexItem[]>([])
 	const [selectedSlugs, setSelectedSlugs] = useState<Set<string>>(new Set())
-	const [saving, setSaving] = useState(false)
+	const [deleted, setDeleted] = useState<Map<string, LoadedBlog>>(new Map())
+	const [progress, setProgress] = useState('')
+	const busy = !!progress
 	const router = useRouter()
 	const searchParams = useSearchParams()
 	// 默认按月分组：组头带年份和月份，一眼看出文章时期；按年分组时一年文章过多、看不出时期
@@ -62,31 +68,20 @@ function BlogArchive() {
 		[router]
 	)
 	const [categoryModalOpen, setCategoryModalOpen] = useState(false)
-	const [categoryList, setCategoryList] = useState<string[]>([])
+	const [editableCategories, setCategoryList] = useState<string[]>([])
+	const categoryList = editMode ? editableCategories : categoriesFromServer
 	const [newCategory, setNewCategory] = useState('')
 
 	const { cancelCoverPreview, onCoverLinkMouseEnter, hoverCoverPreview, mousePosition } = useBlogCoverHover(editMode)
 
-	useEffect(() => {
-		if (!editMode) {
-			setEditableItems(items)
-		}
-	}, [items, editMode])
-
-	useEffect(() => {
-		setCategoryList(categoriesFromServer || [])
-	}, [categoriesFromServer])
-
 	const displayItems = editMode ? editableItems : items
 
 	const { groupedItems, groupKeys, getGroupLabel } = useMemo(() => {
-		const sorted = [...displayItems].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
-
-		const grouped = sorted.reduce(
+		const grouped = displayItems.reduce(
 			(acc, item) => {
 				let key: string
 				let label: string
-				const date = dayjs(item.date)
+				const date = blogDate(item.date)
 
 				switch (displayMode) {
 					case 'category':
@@ -119,7 +114,7 @@ function BlogArchive() {
 				acc[key].items.push(item)
 				return acc
 			},
-			{} as Record<string, { items: BlogIndexItem[]; label: string }>
+			Object.create(null) as Record<string, { items: BlogIndexItem[]; label: string }>
 		)
 
 		const keys = Object.keys(grouped).sort((a, b) => {
@@ -151,16 +146,17 @@ function BlogArchive() {
 	const selectedCount = selectedSlugs.size
 	const buttonText = isAuth ? '保存' : '导入密钥'
 
-	const toggleEditMode = useCallback(() => {
-		if (editMode) {
-			setEditMode(false)
-			setEditableItems(items)
-			setSelectedSlugs(new Set())
-		} else {
-			setEditableItems(items)
-			setEditMode(true)
+	const startEditing = useCallback(() => {
+		if (loading || categoriesLoading) return
+		if (error || categoriesError) {
+			toast.error('文章索引或分类读取失败，请刷新后重试')
+			return
 		}
-	}, [editMode, items])
+		// 编辑期间使用进入时可见的数据；导入密钥和 SWR 刷新都不改变比较基准。
+		setSnapshot({ items, categories: categoriesFromServer })
+		setEditableItems(items)
+		setCategoryList(categoriesFromServer)
+	}, [loading, categoriesLoading, error, categoriesError, items, categoriesFromServer])
 
 	const toggleSelect = useCallback((slug: string) => {
 		setSelectedSlugs(prev => {
@@ -217,19 +213,29 @@ function BlogArchive() {
 			if (!editMode) return
 			event.preventDefault()
 			event.stopPropagation()
-			toggleSelect(slug)
+			if (!busy) toggleSelect(slug)
 		},
-		[editMode, toggleSelect]
+		[editMode, busy, toggleSelect]
 	)
 
-	const handleDeleteSelected = useCallback(() => {
-		if (selectedCount === 0) {
-			toast.info('请选择要删除的文章')
-			return
+	const handleDeleteSelected = useCallback(async () => {
+		if (!selectedSlugs.size) return
+		try {
+			setProgress('核对中...')
+			const articles = await Promise.all(Array.from(selectedSlugs, slug => loadBlog(slug)))
+			setDeleted(prev => {
+				const next = new Map(prev)
+				for (const article of articles) next.set(article.slug, article)
+				return next
+			})
+			setEditableItems(prev => prev.filter(item => !selectedSlugs.has(item.slug)))
+			setSelectedSlugs(new Set())
+		} catch {
+			toast.error('待删除文章读取失败，请刷新后重试')
+		} finally {
+			setProgress('')
 		}
-		setEditableItems(prev => prev.filter(item => !selectedSlugs.has(item.slug)))
-		setSelectedSlugs(new Set())
-	}, [selectedCount, selectedSlugs])
+	}, [selectedSlugs])
 
 	const handleAssignCategory = useCallback((slug: string, category?: string) => {
 		setEditableItems(prev =>
@@ -261,42 +267,27 @@ function BlogArchive() {
 		setCategoryList(nextList)
 	}, [])
 
-	const handleCancel = useCallback(() => {
-		setEditableItems(items)
+	const finishEditing = useCallback(() => {
+		setSnapshot(null)
+		setDeleted(new Map())
 		setSelectedSlugs(new Set())
-		setEditMode(false)
-	}, [items])
+		setCategoryModalOpen(false)
+		setNewCategory('')
+	}, [])
 
 	const handleSave = useCallback(async () => {
-		const removedSlugs = items.filter(item => !editableItems.some(editItem => editItem.slug === item.slug)).map(item => item.slug)
-		const normalizedCategoryList = categoryList.map(c => c.trim()).filter(Boolean)
-		const categoryListChanged = JSON.stringify(normalizedCategoryList) !== JSON.stringify((categoriesFromServer || []).map(c => c.trim()).filter(Boolean))
-		const categoryAssignmentChanged = items.some(origin => {
-			const next = editableItems.find(editItem => editItem.slug === origin.slug)
-			const originCategory = origin.category || ''
-			const nextCategory = next?.category || ''
-			return originCategory !== nextCategory
-		})
-		const hasChanges = removedSlugs.length > 0 || categoryListChanged || categoryAssignmentChanged
-
-		if (!hasChanges) {
-			toast.info('没有需要保存的改动')
-			return
-		}
-
+		if (!snapshot) return
 		try {
-			setSaving(true)
-			await saveBlogEdits(items, editableItems, normalizedCategoryList)
-			setEditMode(false)
-			setSelectedSlugs(new Set())
-			setCategoryModalOpen(false)
-		} catch (error: any) {
+			setProgress('保存中...')
+			const saved = await saveBlogEdits({ original: snapshot, items: editableItems, categories: editableCategories, deleted })
+			if (saved) finishEditing()
+		} catch (error) {
 			console.error(error)
-			toast.error(error?.message || '保存失败')
+			toast.error(error instanceof Error ? error.message : '保存失败')
 		} finally {
-			setSaving(false)
+			setProgress('')
 		}
-	}, [items, editableItems, categoryList, categoriesFromServer])
+	}, [snapshot, editableItems, editableCategories, deleted, finishEditing])
 
 	const handleSaveClick = useCallback(() => {
 		if (!isAuth) {
@@ -328,7 +319,7 @@ function BlogArchive() {
 		const handleKeyDown = (e: KeyboardEvent) => {
 			if (!editMode && (e.ctrlKey || e.metaKey) && e.key === ',') {
 				e.preventDefault()
-				toggleEditMode()
+				startEditing()
 			}
 		}
 
@@ -336,7 +327,7 @@ function BlogArchive() {
 		return () => {
 			window.removeEventListener('keydown', handleKeyDown)
 		}
-	}, [editMode, toggleEditMode])
+	}, [editMode, startEditing])
 
 	return (
 		<>
@@ -353,7 +344,7 @@ function BlogArchive() {
 			/>
 
 			<div className='flex flex-col items-center justify-center gap-6 px-6 pt-24 max-sm:pt-24'>
-				{items.length > 0 && (
+				{displayItems.length > 0 && (
 					<div className='flex items-center gap-3 max-sm:hidden'>
 						<motion.div
 							initial={{ opacity: 0, scale: 0.6 }}
@@ -389,7 +380,7 @@ function BlogArchive() {
 							className='btn-rounded bg-card text-secondary hover:text-brand relative flex items-center gap-2 border px-3 py-2 text-xs font-medium transition-all'>
 							<Search className='size-3.5' />
 							<span>搜索</span>
-							<kbd className='bg-white/60 rounded border px-1.5 py-0.5 text-[10px] font-normal'>
+							<kbd className='rounded border bg-white/60 px-1.5 py-0.5 text-[10px] font-normal'>
 								{typeof navigator !== 'undefined' && /Mac|iPod|iPhone|iPad/.test(navigator.userAgent) ? '⌘K' : 'Ctrl+K'}
 							</kbd>
 						</motion.button>
@@ -422,6 +413,7 @@ function BlogArchive() {
 												whileHover={{ scale: 1.05 }}
 												whileTap={{ scale: 0.95 }}
 												onClick={() => handleSelectGroup(groupKey)}
+												disabled={busy}
 												className={cn(
 													'rounded-lg border px-3 py-1 text-xs transition-colors',
 													groupAllSelected
@@ -469,7 +461,7 @@ function BlogArchive() {
 													'text-secondary shrink-0 text-sm font-medium whitespace-nowrap tabular-nums',
 													displayMode === 'category' ? 'min-w-[84px]' : 'min-w-[44px]'
 												)}>
-												{dayjs(it.date).format(displayMode === 'category' ? 'YYYY-MM-DD' : 'MM-DD')}
+												{blogDate(it.date).format(displayMode === 'category' ? 'YYYY-MM-DD' : 'MM-DD')}
 											</span>
 
 											<div className='relative flex h-2 w-2 items-center justify-center'>
@@ -498,7 +490,7 @@ function BlogArchive() {
 						</motion.div>
 					)
 				})}
-				{items.length > 0 && (
+				{displayItems.length > 0 && (
 					<div className='text-center'>
 						<motion.button
 							initial={{ opacity: 0, scale: 0.6 }}
@@ -514,8 +506,9 @@ function BlogArchive() {
 			</div>
 
 			<div className='pt-12'>
-				{!loading && items.length === 0 && <div className='text-secondary py-6 text-center text-sm'>暂无文章</div>}
-				{loading && <div className='text-secondary py-6 text-center text-sm'>加载中...</div>}
+				{!editMode && error && <div className='text-secondary py-6 text-center text-sm'>文章索引读取失败，请刷新后重试</div>}
+				{!editMode && !error && !loading && !items.length && <div className='text-secondary py-6 text-center text-sm'>暂无文章</div>}
+				{!editMode && loading && <div className='text-secondary py-6 text-center text-sm'>加载中...</div>}
 			</div>
 
 			<motion.div
@@ -524,12 +517,13 @@ function BlogArchive() {
 				className='absolute top-4 right-6 flex items-center gap-3 max-sm:hidden'>
 				{editMode ? (
 					<>
+						{deleted.size > 0 && <span className='text-sm text-red-600'>待删除 {deleted.size} 篇</span>}
 						{enableCategories && (
 							<motion.button
 								whileHover={{ scale: 1.05 }}
 								whileTap={{ scale: 0.95 }}
 								onClick={() => setCategoryModalOpen(true)}
-								disabled={saving}
+								disabled={busy}
 								className='rounded-xl border bg-white/60 px-4 py-2 text-sm transition-colors hover:bg-white/80'>
 								分类
 							</motion.button>
@@ -537,8 +531,8 @@ function BlogArchive() {
 						<motion.button
 							whileHover={{ scale: 1.05 }}
 							whileTap={{ scale: 0.95 }}
-							onClick={handleCancel}
-							disabled={saving}
+							onClick={finishEditing}
+							disabled={busy}
 							className='rounded-xl border bg-white/60 px-6 py-2 text-sm'>
 							取消
 						</motion.button>
@@ -546,6 +540,7 @@ function BlogArchive() {
 							whileHover={{ scale: 1.05 }}
 							whileTap={{ scale: 0.95 }}
 							onClick={selectedCount === editableItems.length ? handleDeselectAll : handleSelectAll}
+							disabled={busy}
 							className='rounded-xl border bg-white/60 px-4 py-2 text-sm transition-colors hover:bg-white/80'>
 							{selectedCount === editableItems.length ? '取消全选' : '全选'}
 						</motion.button>
@@ -553,12 +548,12 @@ function BlogArchive() {
 							whileHover={{ scale: 1.05 }}
 							whileTap={{ scale: 0.95 }}
 							onClick={handleDeleteSelected}
-							disabled={selectedCount === 0}
+							disabled={busy || selectedCount === 0}
 							className='rounded-xl border border-red-200 bg-red-50 px-4 py-2 text-sm text-red-600 transition-colors disabled:opacity-60'>
 							删除(已选:{selectedCount}篇)
 						</motion.button>
-						<motion.button whileHover={{ scale: 1.05 }} whileTap={{ scale: 0.95 }} onClick={handleSaveClick} disabled={saving} className='brand-btn px-6'>
-							{saving ? '保存中...' : buttonText}
+						<motion.button whileHover={{ scale: 1.05 }} whileTap={{ scale: 0.95 }} onClick={handleSaveClick} disabled={busy} className='brand-btn px-6'>
+							{progress || buttonText}
 						</motion.button>
 					</>
 				) : (
@@ -566,7 +561,8 @@ function BlogArchive() {
 						<motion.button
 							whileHover={{ scale: 1.05 }}
 							whileTap={{ scale: 0.95 }}
-							onClick={toggleEditMode}
+							onClick={startEditing}
+							disabled={loading || categoriesLoading}
 							className='bg-card rounded-xl border px-6 py-2 text-sm backdrop-blur-sm transition-colors hover:bg-white/80'>
 							编辑
 						</motion.button>

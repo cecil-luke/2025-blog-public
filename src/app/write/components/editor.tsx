@@ -1,13 +1,17 @@
 import { motion } from 'motion/react'
-import { useWriteStore } from '../stores/write-store'
+import { isCurrent, useWriteStore } from '../stores/write-store'
 import { INIT_DELAY } from '@/consts'
+import { validateSlug } from '@/lib/slug'
+import { cn } from '@/lib/utils'
 import { useRef } from 'react'
 
 const defaultText = 'text'
 
 export function WriteEditor() {
-	const { form, updateForm, images, addFiles } = useWriteStore()
+	const { form, updateForm, mode, operation, session, addFiles } = useWriteStore()
 	const textareaRef = useRef<HTMLTextAreaElement>(null)
+	const slugLocked = mode === 'edit' || !!operation
+	const slugError = !slugLocked && form.slug ? validateSlug(form.slug) : null
 
 	const insertText = (text: string) => {
 		const textarea = textareaRef.current
@@ -147,7 +151,7 @@ export function WriteEditor() {
 
 			const resultImages = await addFiles(imageFiles).catch(() => [])
 
-			if (resultImages && resultImages.length > 0) {
+			if (isCurrent(session) && resultImages.length > 0) {
 				// 为所有处理后的图片（包括新添加和已存在的）生成 markdown
 				const markdowns = resultImages.map(item => (item.type === 'url' ? `![](${item.url})` : `![](local-image:${item.id})`)).join('\n')
 				insertText(markdowns)
@@ -172,11 +176,20 @@ export function WriteEditor() {
 				<input
 					type='text'
 					placeholder='slug（xx-xx）'
-					className='bg-card w-[200px] rounded-lg border px-3 py-2 text-sm'
+					aria-label='slug'
+					aria-invalid={!!slugError}
+					title={slugLocked ? '发布期间或已发布文章的 slug 不能修改' : '用作文章网址，例如 my-first-post'}
+					readOnly={slugLocked}
+					className={cn(
+						'bg-card w-[200px] rounded-lg border px-3 py-2 text-sm',
+						slugError && 'border-red-400',
+						slugLocked && 'text-secondary cursor-not-allowed'
+					)}
 					value={form.slug}
-					onChange={e => updateForm({ slug: e.target.value })}
+					onChange={e => updateForm({ slug: e.target.value.trim() })}
 				/>
 			</div>
+			{slugError && <p className='-mt-1 mb-2 text-right text-xs text-red-500'>{slugError}</p>}
 			<textarea
 				ref={textareaRef}
 				placeholder='Markdown 内容'
